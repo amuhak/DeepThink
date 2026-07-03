@@ -406,6 +406,7 @@ async def run_flash_agent_blocking(messages: list[ChatMessage]) -> dict:
     return {
         "status": "SOLVED",
         "final_answer": result["content"],
+        "reasoning_content": result.get("reasoning_content", ""),
         "loops": 1,
         "plan": "Single-call FlashAgent Execution",
         "worker_count": 1,

@@ -138,6 +138,7 @@ async def run_flash_agent(messages: list[dict], writer) -> str:
         
     final_content = ""
     accumulated_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    accumulated_reasoning = ""
     streamed_final_chars_count = 0
     
     max_tool_executions = 9
@@ -171,6 +172,20 @@ async def run_flash_agent(messages: list[dict], writer) -> str:
         
         # Determine if this iteration is the final answer (no tool calls generated)
         is_final = not resp.tool_calls
+        
+        # Accumulate reasoning
+        curr_reasoning, _ = _extract_answer_from_content(resp.content or "")
+        native_reasoning = getattr(resp, "reasoning_content", "")
+        if native_reasoning:
+            curr_reasoning = (curr_reasoning + "\n\n" + native_reasoning).strip() if curr_reasoning else native_reasoning
+            
+        if is_final:
+            if curr_reasoning.strip():
+                accumulated_reasoning += ("\n\n" if accumulated_reasoning else "") + curr_reasoning.strip()
+        else:
+            curr_text = curr_reasoning or (resp.content or "")
+            if curr_text.strip():
+                accumulated_reasoning += ("\n\n" if accumulated_reasoning else "") + curr_text.strip()
         
         if is_final:
             writer({"event": "state_change", "state": "synthesizing"})
@@ -370,5 +385,6 @@ async def run_flash_agent(messages: list[dict], writer) -> str:
             
     return {
         "content": final_content,
-        "usage": accumulated_usage
+        "usage": accumulated_usage,
+        "reasoning_content": accumulated_reasoning
     }

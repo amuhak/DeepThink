@@ -161,6 +161,7 @@ async def chat_completions(req: ChatCompletionRequest):
                             "message": {
                                 "role": "assistant",
                                 "content": result["final_answer"],
+                                **({"reasoning_content": result.get("reasoning_content")} if result.get("reasoning_content") else {})
                             },
                             "finish_reason": "stop",
                         }

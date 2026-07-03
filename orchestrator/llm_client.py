@@ -124,12 +124,14 @@ class LLMResponse:
         partial: str = "",
         usage: dict | None = None,
         tool_calls: list[dict] = None,
+        reasoning_content: str = "",
     ):
         self.content = content
         self.timed_out = timed_out
         self.partial = partial
         self.usage = usage or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         self.tool_calls = tool_calls or []
+        self.reasoning_content = reasoning_content
 
 
 class LLMClient:
@@ -345,6 +347,7 @@ class LLMClient:
                     timed_out=False,
                     usage=usage,
                     tool_calls=tool_calls,
+                    reasoning_content=reasoning,
                 )
 
             except (openai.APITimeoutError, httpx.TimeoutException):
