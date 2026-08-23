@@ -1,9 +1,26 @@
 import json
+import os
 import re
 import asyncio
 from state import DeepThinkState
 from llm_client import flash_client
-from nodes.flash_worker import TOOLS, run_code, run_search, run_scrape
+from nodes.flash_worker import (
+    TOOLS,
+    run_code,
+    run_search,
+    run_scrape,
+    _tool_call_was_productive,
+    _truncate_tool_result,
+    _trim_conversation,
+)
+
+# Emit reasoning tokens as they arrive instead of after the LLM call returns.
+# Set to 0 to fall back to the old buffer-everything behaviour.
+STREAM_REASONING_LIVE = os.environ.get("STREAM_REASONING_LIVE", "1") == "1"
+# Characters per outbound chunk when replaying the final answer. The old value
+# of 4, with a 3ms sleep between chunks, cost ~16s of pure artificial delay on a
+# 21k-character answer.
+ANSWER_CHUNK_CHARS = int(os.environ.get("ANSWER_CHUNK_CHARS", "48"))
 
 
 def _extract_answer_from_content(raw_content: str) -> tuple[str, str]:
@@ -143,13 +160,30 @@ async def run_flash_agent(messages: list[dict], writer) -> str:
     
     max_tool_executions = 9
     tool_executions_count = 0
+    wasted_tool_calls = 0
     
     for iteration in range(15):
         buffered_tokens = []
         
         def on_token(chunk, is_reasoning=False):
-            # Always buffer all tokens of this iteration to classify reasoning vs final content
-            buffered_tokens.append((chunk, is_reasoning))
+            # Reasoning can be emitted the moment it arrives: whether this
+            # iteration turns out to be final is irrelevant, because reasoning
+            # is never part of the answer either way. That removes the stall
+            # where a whole LLM call had to finish before anything reached the
+            # client, and on a thinking model reasoning is most of the tokens.
+            #
+            # Plain content still has to be held. is_final is only known once
+            # the call returns with no tool calls, and streaming content early
+            # would put the final answer in the thinking accordion.
+            if is_reasoning and STREAM_REASONING_LIVE:
+                writer({
+                    "event": "token",
+                    "source": "Think",
+                    "text": chunk,
+                    "is_reasoning": True,
+                })
+            else:
+                buffered_tokens.append((chunk, is_reasoning))
 
         # Filter tools to only include what FlashAgent supports (exclude get_pdf_nexttime)
         if tool_executions_count >= max_tool_executions:
@@ -172,6 +206,28 @@ async def run_flash_agent(messages: list[dict], writer) -> str:
         
         # Determine if this iteration is the final answer (no tool calls generated)
         is_final = not resp.tool_calls
+
+        # A response that stopped at max_tokens is a fragment, not an answer. It
+        # arrives with no tool calls -- there was no room left to emit one -- so
+        # the old `not resp.tool_calls` test called it final and shipped the
+        # scratchpad as the reply. Hand the model its own fragment back and make
+        # it commit to an answer instead.
+        if is_final and getattr(resp, "truncated", False) and iteration < 14:
+            print(f"[WARN] iteration {iteration} hit max_tokens ({len(resp.content or '')} "
+                  f"chars, finish_reason=length) -- treating as reasoning, not a final answer")
+            if resp.content:
+                accumulated_reasoning += (chr(10)*2 if accumulated_reasoning else "") + resp.content.strip()
+                writer({"event": "token", "source": "Think",
+                        "text": resp.content, "is_reasoning": True})
+            conversation.append({"role": "assistant", "content": resp.content or ""})
+            conversation.append({
+                "role": "user",
+                "content": ("SYSTEM WARNING: You ran out of output budget before "
+                            "finishing. Do not continue that draft and do not "
+                            "measure or count your output. Write the final answer "
+                            "now, immediately, in a few short sentences."),
+            })
+            continue
         
         # Accumulate reasoning
         curr_reasoning, _ = _extract_answer_from_content(resp.content or "")
@@ -207,10 +263,12 @@ async def run_flash_agent(messages: list[dict], writer) -> str:
                 })
             
             if answer_text:
-                # Stream the actual answer with paced typing
-                for i in range(0, len(answer_text), 4):
-                    chunk = answer_text[i:i+4]
-                    await asyncio.sleep(0.003)
+                # Replay the answer in chunks. sleep(0) yields to the event loop
+                # so the SSE generator can drain the queue, without adding the
+                # fixed per-chunk delay the old pacing did.
+                for i in range(0, len(answer_text), ANSWER_CHUNK_CHARS):
+                    chunk = answer_text[i:i+ANSWER_CHUNK_CHARS]
+                    await asyncio.sleep(0)
                     writer({
                         "event": "token",
                         "source": "Think",
@@ -275,8 +333,6 @@ async def run_flash_agent(messages: list[dict], writer) -> str:
                 })
                 continue
                 
-            # Valid tool call initiated, increment count
-            tool_executions_count += 1
             
             res_str = ""
             if name == "run_code":
@@ -305,11 +361,21 @@ async def run_flash_agent(messages: list[dict], writer) -> str:
             else:
                 res_str = f"ERROR: Unknown tool '{name}'."
                 
+            # Only a call that returned usable data spends quota. Empty
+            # searches used to exhaust all 9 slots and force the agent to
+            # answer from memory with nothing gathered.
+            if _tool_call_was_productive(name, res_str):
+                tool_executions_count += 1
+            else:
+                wasted_tool_calls += 1
+
             conversation.append({
                 "role": "tool",
                 "tool_call_id": call_id,
                 "name": name,
-                "content": res_str
+                # /think capped nothing here, so nine full-size scrapes could
+                # reach ~112k tokens on their own.
+                "content": _truncate_tool_result(res_str),
             })
             
     # Final Synthesis Safeguard: Ensure the user ALWAYS receives a visible final answer.
@@ -327,11 +393,13 @@ async def run_flash_agent(messages: list[dict], writer) -> str:
         def on_token_final(chunk, is_reasoning=False):
             buffered_tokens.append((chunk, is_reasoning))
             
+        # Pure 'write your answer' call -- see flash_worker for rationale.
         resp = await flash_client.invoke(
             conversation,
             tools=[],
             on_token=on_token_final,
             temperature=0.6,
+            enable_thinking=False,
         )
         
         # Flush the final answer tokens using the same boundary detection

@@ -114,6 +114,13 @@ FLASH_LLM_URL = os.environ.get("FLASH_LLM_URL", "https://llm.prnt.ink/v1")
 PRO_MODEL = os.environ.get("PRO_MODEL", "unsloth/Qwen3.6-27B")
 FLASH_MODEL = os.environ.get("FLASH_MODEL", "unsloth/Qwen3.6-27B")
 FLASH_TIMEOUT = int(os.environ.get("FLASH_TIMEOUT_SECONDS", "180"))
+# Max silence between streamed chunks before a call is considered hung. Must
+# comfortably exceed prompt-prefill time for the largest prompt the agent
+# builds, or healthy calls get killed and retried during prefill.
+STALL_TIMEOUT = int(os.environ.get("FLASH_STALL_SECONDS", "600"))
+# Output budget per call. Configurable so the truncation-recovery path can
+# be exercised deliberately with a small value.
+MAX_TOKENS = int(os.environ.get("FLASH_MAX_TOKENS", "16384"))
 
 
 class LLMResponse:
@@ -125,6 +132,8 @@ class LLMResponse:
         usage: dict | None = None,
         tool_calls: list[dict] = None,
         reasoning_content: str = "",
+        finish_reason: str = "",
+        used_reasoning_as_content: bool = False,
     ):
         self.content = content
         self.timed_out = timed_out
@@ -132,18 +141,35 @@ class LLMResponse:
         self.usage = usage or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         self.tool_calls = tool_calls or []
         self.reasoning_content = reasoning_content
+        # "length" means llama.cpp stopped at max_tokens: whatever is in
+        # content is a fragment, not a finished answer.
+        self.finish_reason = finish_reason
+        self.truncated = finish_reason == "length"
+        # True when `content` is not a real answer at all: the model spent its
+        # whole budget in <think> and we back-filled content from reasoning.
+        # Callers that need a presentable answer must retry rather than ship it.
+        self.used_reasoning_as_content = used_reasoning_as_content
 
 
 class LLMClient:
-    def __init__(self, base_url: str, model: str, timeout: int = 180):
+    def __init__(self, base_url: str, model: str, timeout: int = 180,
+                 stall_timeout: int | None = None):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        # Requests here stream, so httpx `read` is the gap allowed BETWEEN
+        # chunks, not a budget for the whole generation. llama.cpp sends nothing
+        # while it prefills, and prefill is slow for the big prompts this agent
+        # builds: ~285 tok/s measured, so a 22k-token prompt is ~80s of silence
+        # on an idle box and well past 120s once slots are contended. Sizing
+        # this like a per-call budget is what made long requests die mid-answer.
+        self.stall_timeout = stall_timeout or STALL_TIMEOUT
         self.client = AsyncOpenAI(
             base_url=self.base_url,
             api_key=os.environ.get("OPENAI_API_KEY", "dummy"),
             http_client=httpx.AsyncClient(
-                timeout=httpx.Timeout(None, read=float(timeout), connect=10.0),
+                timeout=httpx.Timeout(None, read=float(self.stall_timeout),
+                                      connect=10.0),
                 limits=httpx.Limits(max_connections=10),
             ),
         )
@@ -155,6 +181,8 @@ class LLMClient:
         tool_choice: str = None,
         temperature: float = None,
         on_token=None,
+        enable_thinking: bool | None = None,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         return await self._request(
             messages=messages,
@@ -162,6 +190,8 @@ class LLMClient:
             tool_choice=tool_choice,
             temperature=temperature,
             on_token=on_token,
+            enable_thinking=enable_thinking,
+            max_tokens=max_tokens,
         )
 
     async def invoke_json(
@@ -170,12 +200,36 @@ class LLMClient:
         temperature: float = None,
         on_token=None,
     ) -> LLMResponse:
-        return await self._request(
+        resp = await self._request(
             messages=messages,
             temperature=temperature,
             on_token=on_token,
             response_format={"type": "json_object"},
         )
+        # A node that spent its whole budget in <think> returns either a cut-off
+        # object or back-filled reasoning. Either way the caller's json.loads
+        # fails and it silently degrades -- the evaluator falls back to RETRY,
+        # the planner to two generic prompts. Retry once with thinking off: the
+        # model has already reasoned, and emitting the object needs no
+        # deliberation.
+        if resp.truncated or resp.used_reasoning_as_content:
+            print(
+                f"[LLM Client] JSON response unusable "
+                f"(finish_reason={resp.finish_reason!r}, "
+                f"reasoning_fallback={resp.used_reasoning_as_content}) -- "
+                f"retrying with thinking disabled",
+                flush=True,
+            )
+            retry = await self._request(
+                messages=messages,
+                temperature=temperature,
+                on_token=on_token,
+                response_format={"type": "json_object"},
+                enable_thinking=False,
+            )
+            if retry.content and not retry.used_reasoning_as_content:
+                return retry
+        return resp
 
     async def _request(
         self,
@@ -185,12 +239,14 @@ class LLMClient:
         temperature: float = None,
         on_token=None,
         response_format: dict = None,
+        enable_thinking: bool | None = None,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         # Build standard chat completion parameters with minimal explicit overrides
         kwargs = {
             "model": self.model,
             "messages": messages,
-            "max_tokens": 16384,
+            "max_tokens": max_tokens or MAX_TOKENS,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
@@ -203,6 +259,14 @@ class LLMClient:
             kwargs["tools"] = tools
         if tool_choice is not None:
             kwargs["tool_choice"] = tool_choice
+        # Qwen3 thinks by default. A node that only has to render already-gathered
+        # findings has nothing to reason about, and letting it think risks it
+        # burning the entire output budget inside <think> and returning empty
+        # content. llama.cpp takes the switch via the chat template.
+        if enable_thinking is not None:
+            kwargs["extra_body"] = {
+                "chat_template_kwargs": {"enable_thinking": enable_thinking}
+            }
 
         debug_mode = os.environ.get("DEBUG_LLM", "0") == "1"
         if debug_mode:
@@ -216,6 +280,7 @@ class LLMClient:
                 reasoning = ""
                 tool_calls = []
                 usage = None
+                finish_reason = ""
 
                 stream_filter = ToolCallStreamFilter(on_token) if on_token else None
                 on_token_fn = stream_filter.process if stream_filter else None
@@ -227,6 +292,8 @@ class LLMClient:
                             usage = chunk.usage.model_dump()
                         continue
 
+                    if chunk.choices[0].finish_reason:
+                        finish_reason = chunk.choices[0].finish_reason
                     delta = chunk.choices[0].delta
                     new_content = delta.content or ""
                     
@@ -304,8 +371,10 @@ class LLMClient:
                                     }
                                 })
                                 
+                used_reasoning_as_content = False
                 if len(content.strip()) < 10 and reasoning.strip():
                     content = reasoning
+                    used_reasoning_as_content = True
 
                 def clean_tool_calls(text: str, actual_tool_calls: list[dict]) -> str:
                     if not actual_tool_calls:
@@ -348,6 +417,8 @@ class LLMClient:
                     usage=usage,
                     tool_calls=tool_calls,
                     reasoning_content=reasoning,
+                    finish_reason=finish_reason,
+                    used_reasoning_as_content=used_reasoning_as_content,
                 )
 
             except (openai.APITimeoutError, httpx.TimeoutException):

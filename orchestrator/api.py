@@ -7,6 +7,9 @@ from collections import OrderedDict
 from fastapi import HTTPException
 from pydantic import BaseModel
 
+# How long the SSE stream may stay silent before sending a keep-alive comment.
+HEARTBEAT_SECONDS = 10.0
+
 
 class DeepThinkQueue:
     def __init__(self):
@@ -121,6 +124,12 @@ async def run_streaming(
     thinking_open = True
     last_source = None
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    # Whether any user-visible (non-thinking) content ever reached the client,
+    # and the final_answer the graph settled on. If the synthesizer streams only
+    # reasoning -- or dies before streaming anything -- these are what keep the
+    # response from being an empty message.
+    emitted_visible = False
+    captured_final_answer = ""
 
     config = {"recursion_limit": 100}
     if config_overrides:
@@ -187,8 +196,10 @@ async def run_streaming(
                                 if thinking_open:
                                     yield build_sse_chunk(chunk_id, "\n</thinking>\n\n")
                                     thinking_open = False
+                                emitted_visible = True
                                 yield build_sse_chunk(chunk_id, text)
                         elif not thinking_open:
+                            emitted_visible = True
                             yield build_sse_chunk(chunk_id, text)
                         elif source in ["Planner", "Evaluator", "PDF Processor"]:
                             if last_source != source:
@@ -235,6 +246,8 @@ async def run_streaming(
 
                 elif ptype == "updates":
                     for node_name, node_update in part.get("data", {}).items():
+                        if node_update and isinstance(node_update, dict) and node_update.get("final_answer"):
+                            captured_final_answer = node_update["final_answer"]
                         if node_update and isinstance(node_update, dict) and "usage" in node_update and node_update["usage"]:
                             u = node_update["usage"]
                             total_usage["prompt_tokens"] += u.get("prompt_tokens", 0)
@@ -253,6 +266,26 @@ async def run_streaming(
     if thinking_open:
         yield build_sse_chunk(chunk_id, "\n</thinking>\n\n")
         thinking_open = False
+
+    # Safety net. Token events are the only thing forwarded above, so a
+    # synthesizer that emits nothing visible (all reasoning, an API error, or a
+    # max_tokens cut mid-<think>) used to leave the user with a blank message
+    # after hours of work. Fall back to whatever final_answer the graph produced.
+    if not emitted_visible:
+        if captured_final_answer.strip():
+            print(
+                f"[API] No visible tokens streamed; falling back to "
+                f"final_answer ({len(captured_final_answer)} chars)",
+                flush=True,
+            )
+            yield build_sse_chunk(chunk_id, captured_final_answer)
+        else:
+            print("[API] No visible tokens and no final_answer in state", flush=True)
+            yield build_sse_chunk(
+                chunk_id,
+                "**DeepThink produced no final answer.** The research loop ran but "
+                "the synthesizer returned nothing. See the reasoning trace above.",
+            )
 
     yield build_sse_chunk(chunk_id, "", finish_reason="stop", usage=total_usage)
 
@@ -332,7 +365,14 @@ async def run_flash_agent_stream(
     ))
     
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    
+
+    # Heartbeat on a timer, not on agent events. The agent can be legitimately
+    # silent for minutes -- waiting on prompt prefill, or on a slow tool -- and
+    # a stream that sends nothing for that long gets torn down by whatever sits
+    # in between. An SSE comment keeps the connection alive without appearing in
+    # the assistant's content.
+    last_emit = time.monotonic()
+
     while not agent_task.done() or not queue.empty():
         try:
             if not queue.empty():
@@ -340,8 +380,13 @@ async def run_flash_agent_stream(
             else:
                 data = await asyncio.wait_for(queue.get(), timeout=0.1)
         except asyncio.TimeoutError:
+            if time.monotonic() - last_emit >= HEARTBEAT_SECONDS:
+                last_emit = time.monotonic()
+                yield ": keep-alive\n\n"
             continue
-            
+
+        last_emit = time.monotonic()
+
         event = data.get("event", "")
         if event == "state_change":
             pass  # Handled dynamically by token's is_reasoning flag

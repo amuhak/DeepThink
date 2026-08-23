@@ -65,11 +65,70 @@ async def advisor_synthesizer(state: DeepThinkState) -> dict:
         },
     ]
 
-    # Use 'General Thinking' settings for high-quality prose
-    resp = await pro_client.invoke(
-        messages,
-        temperature=1.0,
-        on_token=on_token,
-    )
+    # The synthesizer renders findings that are already gathered, so it has
+    # nothing left to reason about. Thinking is disabled outright: previously
+    # this node spent its entire 16384-token budget inside <think> doing
+    # capacity arithmetic, hit finish_reason=length, and returned empty content
+    # -- which is how a 6-hour run shipped a blank message.
+    total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    answer = ""
 
-    return {"final_answer": resp.content, "status": "SOLVED", "usage": resp.usage}
+    for attempt in range(3):
+        resp = await pro_client.invoke(
+            messages,
+            temperature=1.0,
+            on_token=on_token,
+            enable_thinking=False,
+        )
+
+        if resp.usage:
+            for k in total_usage:
+                total_usage[k] += resp.usage.get(k, 0)
+
+        candidate = (resp.content or "").strip()
+
+        # A report that stopped at max_tokens is still a usable report; one that
+        # is empty, or that is only back-filled reasoning, is not an answer.
+        usable = (
+            len(candidate) >= 200
+            and not resp.used_reasoning_as_content
+        )
+        if usable:
+            answer = resp.content
+            break
+
+        print(
+            f"[Synthesizer] attempt {attempt + 1} unusable "
+            f"(chars={len(candidate)}, finish_reason={resp.finish_reason!r}, "
+            f"reasoning_fallback={resp.used_reasoning_as_content}) -- retrying",
+            flush=True,
+        )
+        answer = answer or candidate
+
+        # Keep the best fragment we have and demand a committed answer.
+        messages = messages + [
+            {"role": "assistant", "content": candidate[:2000]},
+            {
+                "role": "user",
+                "content": (
+                    "SYSTEM WARNING: You did not produce a usable report. Do not "
+                    "think, plan, deliberate, or perform arithmetic. Write the "
+                    "final technical report now, immediately, starting with a "
+                    "Markdown header. Be decisive and concise."
+                ),
+            },
+        ]
+
+    if not answer.strip():
+        # Never return empty: the streaming layer would render a blank message.
+        nl = chr(10)
+        answer = (
+            "## Synthesis Failed" + nl * 2
+            + "The research loop completed but the synthesizer could not produce "
+            + "a final report across 3 attempts. The evaluator's last critique "
+            + "is included below as the best available summary." + nl * 2
+            + (state.get("evaluation_history") or ["(no critique recorded)"])[-1]
+        )
+
+    print(f"[Synthesizer] Done. final_answer chars={len(answer)}", flush=True)
+    return {"final_answer": answer, "status": "SOLVED", "usage": total_usage}

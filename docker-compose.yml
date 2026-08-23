@@ -8,6 +8,7 @@ services:
       - SEARXNG_URL=http://searxng:8080
       - SANDBOX_URL=http://code-sandbox:8000
       - FIRECRAWL_URL=http://firecrawl-api:3002
+      - FLASH_MAX_TOKENS=${FLASH_MAX_TOKENS:-16384}
     ports:
       - "${ORCHESTRATOR_PORT:-8000}:8000"
     depends_on:

@@ -12,6 +12,12 @@ from nodes.advisor_synthesizer import advisor_synthesizer
 
 def route_to_workers(state: DeepThinkState) -> list[Send]:
     prompts = state.get("flash_prompts", [])
+    # Belt-and-braces cap: the planner enforces this too, but fan-out beyond
+    # the backend's slot count only adds queueing latency, never throughput.
+    max_workers = int(os.environ.get("NUM_FLASH_EXPLORERS", "4"))
+    if len(prompts) > max_workers:
+        print(f"[Graph] Capping fan-out {len(prompts)} -> {max_workers}", flush=True)
+        prompts = prompts[:max_workers]
     print(f"[Graph] route_to_workers called with {len(prompts)} prompts, loop={state.get('loop_count', 0)}", flush=True)
     if not prompts:
         print(f"[Graph] WARNING: flash_prompts is empty!", flush=True)

@@ -191,6 +191,15 @@ async def advisor_planner(state: DeepThinkState) -> dict:
         data = parse_json_response(resp.content)
         prompts = data.get("prompts", [])
         plan = data.get("plan", "No plan provided")
+        # NUM_PROMPTS in the system prompt is advisory and the model routinely
+        # ignored it, returning 8-12 workers against a 4-slot llama.cpp server.
+        # Enforce the cap here so fan-out can never exceed capacity.
+        if len(prompts) > n_explorers:
+            print(
+                f"[Planner] Capping {len(prompts)} prompts to {n_explorers}",
+                flush=True,
+            )
+            prompts = prompts[:n_explorers]
     except (json.JSONDecodeError, KeyError) as e:
         print(f"[Planner] JSON parse failed: {e}. Raw: {raw[:500]}", flush=True)
         prompts = [

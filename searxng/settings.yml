@@ -177,7 +177,7 @@ preferences:
 #
 outgoing:
   # default timeout in seconds, can be override by engine
-  request_timeout: 3.0
+  request_timeout: 10.0
   # the maximum timeout in seconds
   # max_request_timeout: 10.0
   # suffix of searxng_useragent, could contain information like an email address
@@ -530,7 +530,6 @@ engines:
   - name: bing
     engine: bing
     shortcut: bi
-    disabled: true
     # base_url: https://cn.bing.com  # for instances hosted in China
 
   - name: bing images
@@ -1355,7 +1354,6 @@ engines:
     # To get an API key, please follow the instructions at
     # - https://about.marginalia-search.com/article/api/
     # api_key: ''
-    disabled: true
     inactive: true
 
   - name: mastodon users
@@ -1794,7 +1792,6 @@ engines:
     engine: qwant
     shortcut: qw
     categories: [general, web]
-    disabled: true
 
   - name: qwant news
     qwant_categ: news
@@ -2394,7 +2391,6 @@ engines:
     shortcut: mjk
     engine: mojeek
     categories: [general, web]
-    disabled: true
 
   - name: mojeek images
     shortcut: mjkimg

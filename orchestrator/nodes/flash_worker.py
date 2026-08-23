@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import asyncio
 import httpx
 
 from langgraph.config import get_stream_writer
@@ -13,6 +14,117 @@ SANDBOX_URL = os.environ.get("SANDBOX_URL", "http://code-sandbox:8000")
 FIRECRAWL_URL = os.environ.get("FIRECRAWL_URL", "http://firecrawl-api:3002")
 
 MAX_TOOL_ITERATIONS = 15
+
+# SearxNG rate-limits hard when many workers query at once: DuckDuckGo starts
+# returning CAPTCHAs, Brave returns 429s with a 180s suspension, and every
+# query comes back with zero results. Keep only a couple of searches in
+# flight and retry with backoff instead of stampeding the engines.
+SEARCH_CONCURRENCY = int(os.environ.get("SEARCH_CONCURRENCY", "2"))
+SEARCH_ATTEMPTS = int(os.environ.get("SEARCH_ATTEMPTS", "3"))
+_search_semaphore = None
+
+
+def _get_search_semaphore():
+    # Created lazily so it binds to the running loop, not import time.
+    global _search_semaphore
+    if _search_semaphore is None:
+        _search_semaphore = asyncio.Semaphore(SEARCH_CONCURRENCY)
+    return _search_semaphore
+
+
+def _tool_call_was_productive(name: str, result_str: str) -> bool:
+    """Whether a tool call returned usable data, and so should spend quota.
+
+    Charging the quota for searches that come back empty is what let a degraded
+    search backend burn a worker's entire tool budget without it learning
+    anything: the model kept rephrasing, got nothing each time, and ran out of
+    calls before it could answer.
+    """
+    text = (result_str or "").strip()
+    if not text:
+        return False
+    if name == "run_search":
+        return "No results found." not in text and not text.startswith("Search error")
+    if name == "run_scrape":
+        return len(text) >= 200 and "scrape error" not in text[:200].lower()
+    return True
+
+# The four slots on the llama.cpp server share ONE unified 136704-token KV
+# cache, even though every slot advertises the full window. With 4 explorers
+# in flight the real budget is ~34k tokens each, and the server only reports
+# "Context size has been exceeded" after paying for a full prefill -- and it
+# kills every in-flight slot, not just the oversized one. Measured failure:
+# workers at 23058 + 38404 + 20040 + 56058 = 137560 tokens. So bound what
+# enters a conversation instead of discovering the ceiling at decode time.
+MAX_TOOL_RESULT_CHARS = int(os.environ.get("MAX_TOOL_RESULT_CHARS", "8000"))
+CONVERSATION_CHAR_BUDGET = int(
+    os.environ.get("CONVERSATION_CHAR_BUDGET", "68000")
+)
+# The ceiling covers prompt AND generation, so the output reserve has to come
+# out of the same 34k. A worker summarises findings rather than writing a
+# report, so 8k is ample -- and the prompt room it frees is where research
+# quality actually lives. The synthesizer runs alone with the whole pool and
+# keeps the full FLASH_MAX_TOKENS.
+WORKER_MAX_TOKENS = int(os.environ.get("WORKER_MAX_TOKENS", "8192"))
+# What a trimmed-down tool result keeps. Enough to recall what the call was
+# and roughly what it returned, so the model does not re-run it.
+TRIMMED_TOOL_RESULT_CHARS = 500
+
+
+def _truncate_tool_result(text: str, limit: int = None) -> str:
+    """Clip a single tool result to something the shared KV cache absorbs."""
+    limit = MAX_TOOL_RESULT_CHARS if limit is None else limit
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    return (
+        text[:limit]
+        + f"\n\n[... truncated {len(text) - limit} of {len(text)} chars ...]"
+    )
+
+
+def _trim_conversation(conversation: list[dict], label: str = "") -> int:
+    """Shrink the oldest tool results until the conversation fits the budget.
+
+    Trims oldest-first: an early scrape has usually already been summarised
+    into the model's own later replies, whereas the recent turns carry the
+    train of thought it is still working from. The system prompt and the
+    model's own messages are never touched.
+
+    Returns the number of characters freed. Mutates in place.
+    """
+    total = sum(len(m.get("content") or "") for m in conversation)
+    if total <= CONVERSATION_CHAR_BUDGET:
+        return 0
+    before = total
+    for msg in conversation:
+        if total <= CONVERSATION_CHAR_BUDGET:
+            break
+        if msg.get("role") != "tool":
+            continue
+        content = msg.get("content") or ""
+        if len(content) <= TRIMMED_TOOL_RESULT_CHARS:
+            continue
+        dropped = len(content) - TRIMMED_TOOL_RESULT_CHARS
+        stub = (
+            content[:TRIMMED_TOOL_RESULT_CHARS]
+            + f"\n[... {dropped} chars dropped to fit the context window ...]"
+        )
+        # The stub costs characters too. Track the real total so the loop
+        # cannot stop while the conversation is still over budget.
+        if len(stub) >= len(content):
+            continue
+        total -= len(content) - len(stub)
+        msg["content"] = stub
+    freed = before - total
+    if freed:
+        print(
+            f"{label}Trimmed {freed} chars from conversation "
+            f"({before} -> {total}, budget {CONVERSATION_CHAR_BUDGET})",
+            flush=True,
+        )
+    return freed
+
 
 FLASH_SYSTEM = """You are a high-performance research worker. You have direct access to a Python sandbox, a Web Search engine, and a URL Scraper.
 
@@ -165,17 +277,37 @@ async def run_search(query: str, worker_id: int) -> str:
         exclusions = " -site:sciencedirect.com -site:elsevier.com -site:springer.com -site:nature.com -site:ieee.com -site:acm.org"
         query = query + exclusions
 
+    results = []
+    unresponsive = []
+    attempts = 0
+    async with _get_search_semaphore():
+        for attempt in range(SEARCH_ATTEMPTS):
+            attempts = attempt + 1
+            try:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    resp = await client.get(
+                        f"{SEARXNG_URL}/search",
+                        params={"q": query.strip(), "format": "json", "pageno": 1},
+                    )
+                data = resp.json()
+                results = data.get("results", [])
+                unresponsive = data.get("unresponsive_engines", [])
+            except Exception as e:
+                results = []
+                unresponsive = [["transport", str(e)]]
+            if results:
+                break
+            if attempt < SEARCH_ATTEMPTS - 1:
+                # Brave suspends for 180s; a short backoff is enough to let
+                # the other engines in the pool recover and answer.
+                await asyncio.sleep(2.0 * (attempt + 1))
+
+    print(
+        f"[Worker {worker_id}] Search '{query[:70]}': {len(results)} results "
+        f"(attempts={attempts}, unresponsive={unresponsive})",
+        flush=True,
+    )
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(
-                f"{SEARXNG_URL}/search",
-                params={"q": query.strip(), "format": "json", "pageno": 1},
-            )
-        data = resp.json()
-        results = data.get("results", [])
-        print(
-            f"[Worker {worker_id}] Search '{query}': {len(results)} results from {data.get('engines', [])}"
-        )
         snippets = []
         for r in results:
             title = r.get("title", "")
@@ -265,6 +397,8 @@ async def flash_worker(state: DeepThinkState) -> dict:
     local_failed_queries = set()
     local_pending_pdfs = []
     no_tool_prompt_count = 0
+    wasted_tool_calls = 0
+    search_degraded_notified = False
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     max_tool_executions = 9
     tool_executions_count = 0
@@ -285,11 +419,13 @@ async def flash_worker(state: DeepThinkState) -> dict:
         else:
             supported_tools = TOOLS
 
+        _trim_conversation(conversation, f"[Worker {worker_id}] ")
         resp = await flash_client.invoke(
             conversation,
             tools=supported_tools,
             on_token=on_token,
             temperature=0.6,
+            max_tokens=WORKER_MAX_TOKENS,
         )
 
         if resp.usage:
@@ -371,8 +507,6 @@ async def flash_worker(state: DeepThinkState) -> dict:
             name = tc["function"]["name"]
             arguments_str = tc["function"]["arguments"]
             call_id = tc["id"]
-            
-            tool_executions_count += 1
 
             try:
                 args = json.loads(arguments_str)
@@ -422,7 +556,12 @@ async def flash_worker(state: DeepThinkState) -> dict:
                     "exit_code": 0,
                     "timed_out": False,
                 })
-                result_str = f"Scraped content from {url}:\n{scrape_result}"
+                # Uncapped, a 50k-char scrape is ~12.5k tokens: over a third of
+                # this worker's share of the shared cache, in one tool call.
+                result_str = (
+                    f"Scraped content from {url}:\n"
+                    f"{_truncate_tool_result(scrape_result)}"
+                )
             elif name == "get_pdf_nexttime":
                 url = args.get("url", "")
                 question = args.get("question", "")
@@ -438,11 +577,25 @@ async def flash_worker(state: DeepThinkState) -> dict:
             else:
                 result_str = f"ERROR: Unknown tool '{name}'."
 
+            if _tool_call_was_productive(name, result_str):
+                tool_executions_count += 1
+            else:
+                wasted_tool_calls += 1
+
             conversation.append({
                 "role": "tool",
                 "tool_call_id": call_id,
                 "name": name,
                 "content": result_str
+            })
+
+        # Tell the model once that the tool is broken rather than letting it
+        # rephrase its way down to one-word queries.
+        if wasted_tool_calls >= 3 and not search_degraded_notified:
+            search_degraded_notified = True
+            conversation.append({
+                "role": "user",
+                "content": 'SYSTEM NOTE: The web search backend is returning no results, and these failures are NOT counting against your tool quota. Stop rephrasing search queries -- shortening them will not help. Either call run_scrape directly on an authoritative documentation URL you already know, or write your final answer from your own knowledge, clearly marking which claims you could not verify.',
             })
 
     # Final Synthesis Safeguard for Workers: Ensure fanned-out workers ALWAYS yield a visible FINAL answer.
@@ -454,11 +607,16 @@ async def flash_worker(state: DeepThinkState) -> dict:
             "content": "You have completed your research. Please compile and write your final response now. Remember, your final response MUST start with 'FINAL:' on its own line, followed by your complete answer. Do NOT call any tools."
         })
         
+        # Pure 'write your answer' call -- nothing left to reason about, and
+        # thinking here risks burning the budget and returning no FINAL at all.
+        _trim_conversation(conversation, f"[Worker {worker_id}] ")
         resp = await flash_client.invoke(
             conversation,
             tools=[],
             on_token=on_token,
             temperature=0.6,
+            enable_thinking=False,
+            max_tokens=WORKER_MAX_TOKENS,
         )
         
         if resp.content:
