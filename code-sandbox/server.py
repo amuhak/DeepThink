@@ -214,6 +214,12 @@ def execute_code(req: CodeRequest):
             stderr = (stderr + "\n" if stderr else "") + "Execution timed out"
 
         exit_code = -1 if timed_out else proc.returncode
+        if exit_code == -9:
+            # Only the kernel OOM killer SIGKILLs a run before teardown; say so,
+            # or the model just sees a bare exit -9 with empty stderr.
+            stderr = (stderr + "\n" if stderr else "") + (
+                "Killed (SIGKILL): most likely exceeded the sandbox memory limit (1 GB shared across concurrent runs)."
+            )
         print(f"[SANDBOX] Result: exit_code={exit_code} timed_out={timed_out}")
         if stdout:
             print(f"[SANDBOX] stdout:\n{stdout}")
