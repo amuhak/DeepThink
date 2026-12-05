@@ -17,6 +17,7 @@ services:
     networks:
       - agent_network
       - firecrawl-network
+      - sandbox_network
     restart: unless-stopped
 
   searxng:
@@ -39,11 +40,41 @@ services:
     build: ./code-sandbox
     container_name: deep-think-sandbox
     networks:
-      - agent_network
+      - sandbox_network
+    read_only: true
+    tmpfs:
+      # 755: runs can only write to their own workdir under /tmp/runs
+      - /tmp:size=512m,mode=755,exec,nosuid,nodev
+    init: true
     cap_drop:
       - ALL
+    # Used by the server (root) only; runs drop to a per-run UID with no caps.
+    cap_add:
+      - CHOWN        # hand each run its workdir
+      - DAC_OVERRIDE # delete the workdir whatever perms the run left
+      - KILL         # kill the run's leftover processes
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 1g
     cpus: 1.0
+    pids_limit: 1024
+    depends_on:
+      - egress-proxy
+    restart: unless-stopped
+
+  # The sandbox's only route out: public internet yes; host, LAN, Tailscale
+  # and other containers no (see egress-proxy/squid.conf).
+  egress-proxy:
+    image: ubuntu/squid:latest
+    container_name: deep-think-egress-proxy
+    volumes:
+      - ./egress-proxy/squid.conf:/etc/squid/squid.conf:ro
+    networks:
+      - sandbox_network
+      - sandbox_egress
+    mem_limit: 256m
     restart: unless-stopped
 
 
@@ -69,6 +100,12 @@ services:
 
 networks:
   agent_network:
+    driver: bridge
+  # No direct external access: only the orchestrator and egress proxy share it.
+  sandbox_network:
+    driver: bridge
+    internal: true
+  sandbox_egress:
     driver: bridge
   firecrawl-network:
     external: true
