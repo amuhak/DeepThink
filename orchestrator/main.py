@@ -27,7 +27,8 @@ async def monitor_dependencies():
     searxng_url = os.environ.get("SEARXNG_URL", "http://searxng:8080")
     sandbox_url = os.environ.get("SANDBOX_URL", "http://code-sandbox:8000")
     firecrawl_url = os.environ.get("FIRECRAWL_URL", "http://firecrawl-api:3002")
-    pro_llm_url = os.environ.get("PRO_LLM_URL", "https://llm.amuhak.com/v1")
+    pro_llm_url = os.environ.get("PRO_LLM_URL", "https://llm.amuhak.com/v1").rstrip("/")
+    fallback_llm_url = os.environ.get("FALLBACK_LLM_URL", "http://llm.prnt.ink/v1").strip().rstrip("/")
 
     async with httpx.AsyncClient(timeout=5.0) as client:
         while True:
@@ -59,10 +60,22 @@ async def monitor_dependencies():
             try:
                 res = await client.get(f"{pro_llm_url}/models")
                 details["pro_llm"] = res.status_code == 200
-                if res.status_code != 200: status = "down"
             except Exception:
                 details["pro_llm"] = False
-                status = "down"
+
+            if not details["pro_llm"]:
+                if fallback_llm_url and fallback_llm_url != pro_llm_url:
+                    try:
+                        fb_res = await client.get(f"{fallback_llm_url}/models")
+                        details["fallback_llm"] = fb_res.status_code == 200
+                    except Exception:
+                        details["fallback_llm"] = False
+                    if details["fallback_llm"]:
+                        details["using_fallback"] = True
+                    else:
+                        status = "down"
+                else:
+                    status = "down"
             
             dependency_health["status"] = status
             dependency_health["details"] = details

@@ -1,6 +1,7 @@
 import os
 import json
 import re
+import time
 import httpx
 import openai
 from openai import AsyncOpenAI
@@ -111,8 +112,11 @@ class ToolCallStreamFilter:
 
 PRO_LLM_URL = os.environ.get("PRO_LLM_URL", "https://llm.amuhak.com/v1")
 FLASH_LLM_URL = os.environ.get("FLASH_LLM_URL", "https://llm.prnt.ink/v1")
+FALLBACK_LLM_URL = os.environ.get("FALLBACK_LLM_URL", "http://llm.prnt.ink/v1").strip()
 PRO_MODEL = os.environ.get("PRO_MODEL", "unsloth/Qwen3.6-27B")
 FLASH_MODEL = os.environ.get("FLASH_MODEL", "unsloth/Qwen3.6-27B")
+FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "").strip()
+PRIMARY_COOLDOWN_SECONDS = float(os.environ.get("PRIMARY_COOLDOWN_SECONDS", "60"))
 FLASH_TIMEOUT = int(os.environ.get("FLASH_TIMEOUT_SECONDS", "180"))
 # Max silence between streamed chunks before a call is considered hung. Must
 # comfortably exceed prompt-prefill time for the largest prompt the agent
@@ -152,8 +156,15 @@ class LLMResponse:
 
 
 class LLMClient:
-    def __init__(self, base_url: str, model: str, timeout: int = 180,
-                 stall_timeout: int | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        timeout: int = 180,
+        stall_timeout: int | None = None,
+        fallback_url: str | None = FALLBACK_LLM_URL,
+        fallback_model: str | None = FALLBACK_MODEL,
+    ):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
@@ -164,15 +175,83 @@ class LLMClient:
         # on an idle box and well past 120s once slots are contended. Sizing
         # this like a per-call budget is what made long requests die mid-answer.
         self.stall_timeout = stall_timeout or STALL_TIMEOUT
+        self.fallback_url = fallback_url.rstrip("/") if fallback_url else ""
+        self.fallback_model = fallback_model or self.model
+        self._primary_down_until = 0.0
+
+        has_distinct_fallback = bool(self.fallback_url and self.fallback_url != self.base_url)
+        api_key = os.environ.get("OPENAI_API_KEY", "dummy")
+
         self.client = AsyncOpenAI(
             base_url=self.base_url,
-            api_key=os.environ.get("OPENAI_API_KEY", "dummy"),
+            api_key=api_key,
+            max_retries=0 if has_distinct_fallback else 2,
             http_client=httpx.AsyncClient(
-                timeout=httpx.Timeout(None, read=float(self.stall_timeout),
-                                      connect=10.0),
+                timeout=httpx.Timeout(
+                    None,
+                    read=float(self.stall_timeout),
+                    connect=5.0 if has_distinct_fallback else 10.0,
+                ),
                 limits=httpx.Limits(max_connections=10),
             ),
         )
+        self.fallback_client = (
+            AsyncOpenAI(
+                base_url=self.fallback_url,
+                api_key=os.environ.get("FALLBACK_API_KEY", api_key),
+                http_client=httpx.AsyncClient(
+                    timeout=httpx.Timeout(
+                        None,
+                        read=float(self.stall_timeout),
+                        connect=10.0,
+                    ),
+                    limits=httpx.Limits(max_connections=10),
+                ),
+            )
+            if has_distinct_fallback
+            else None
+        )
+
+    async def _open_stream(self, kwargs: dict):
+        use_fallback = (
+            self.fallback_client is not None
+            and time.monotonic() < self._primary_down_until
+        )
+        if not use_fallback:
+            try:
+                return await self.client.chat.completions.create(**kwargs), False
+            except (
+                openai.APIConnectionError,
+                openai.APITimeoutError,
+                httpx.TransportError,
+                httpx.TimeoutException,
+            ) as e:
+                if self.fallback_client is None:
+                    raise
+                self._primary_down_until = time.monotonic() + PRIMARY_COOLDOWN_SECONDS
+                print(
+                    f"[LLM Client] Primary {self.base_url} unreachable ({e}); "
+                    f"falling back to {self.fallback_url} for {PRIMARY_COOLDOWN_SECONDS:.0f}s",
+                    flush=True,
+                )
+            except openai.APIStatusError as e:
+                if self.fallback_client is None or e.status_code < 500:
+                    raise
+                self._primary_down_until = time.monotonic() + PRIMARY_COOLDOWN_SECONDS
+                print(
+                    f"[LLM Client] Primary {self.base_url} returned HTTP {e.status_code}; "
+                    f"falling back to {self.fallback_url} for {PRIMARY_COOLDOWN_SECONDS:.0f}s",
+                    flush=True,
+                )
+
+        fb_kwargs = {**kwargs, "model": self.fallback_model}
+        try:
+            return await self.fallback_client.chat.completions.create(**fb_kwargs), True
+        except Exception as e:
+            # Raised before the caller's `using_fallback` is assigned, so tag it
+            # or the caller blames the primary for a fallback failure.
+            e.from_fallback = True
+            raise
 
     async def invoke(
         self,
@@ -275,6 +354,7 @@ class LLMClient:
             print(f"[LLM Client] Messages count: {len(messages)}")
 
         for attempt in range(3):
+            using_fallback = False
             try:
                 content = ""
                 reasoning = ""
@@ -285,7 +365,7 @@ class LLMClient:
                 stream_filter = ToolCallStreamFilter(on_token) if on_token else None
                 on_token_fn = stream_filter.process if stream_filter else None
 
-                stream = await self.client.chat.completions.create(**kwargs)
+                stream, using_fallback = await self._open_stream(kwargs)
                 async for chunk in stream:
                     if not chunk.choices:
                         if hasattr(chunk, "usage") and chunk.usage:
@@ -421,12 +501,33 @@ class LLMClient:
                     used_reasoning_as_content=used_reasoning_as_content,
                 )
 
-            except (openai.APITimeoutError, httpx.TimeoutException):
+            except (
+                openai.APIConnectionError,
+                openai.APITimeoutError,
+                httpx.TransportError,
+                httpx.TimeoutException,
+            ) as e:
+                using_fallback = using_fallback or getattr(e, "from_fallback", False)
+                if using_fallback:
+                    print(
+                        f"[LLM Client] Fallback {self.fallback_url} failed "
+                        f"(attempt {attempt + 1}/3): {(e.__cause__ or e)!r}",
+                        flush=True,
+                    )
+                if not using_fallback and self.fallback_client is not None:
+                    self._primary_down_until = time.monotonic() + PRIMARY_COOLDOWN_SECONDS
+                    print(
+                        f"[LLM Client] Primary stream failed ({e}); switching to fallback {self.fallback_url}",
+                        flush=True,
+                    )
+                    continue
+                if using_fallback:
+                    self._primary_down_until = 0.0
                 if attempt == 2:
                     return LLMResponse(
                         content="",
                         timed_out=True,
-                        partial="Timeout on all attempts",
+                        partial=f"Connection/timeout on all attempts: {e}",
                     )
                 continue
             except Exception as e:
